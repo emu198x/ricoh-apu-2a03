@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.2] - 2026-11-30
+
+### Changed
+
+- Released from its own repository, [emu198x/ricoh-apu-2a03](https://github.com/emu198x/ricoh-apu-2a03), with its history. No change to the code.
+
 ## 0.6.1
 
 ### Fixed
