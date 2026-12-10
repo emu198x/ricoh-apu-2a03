@@ -660,8 +660,8 @@ impl Triangle {
     /// [`Self::clock_timer`]), not the output: when either reaches zero
     /// the sequencer freezes and the DAC keeps emitting the current
     /// step, so a silenced triangle holds a DC level rather than
-    /// dropping to 0 (NESdev `APU_Triangle`; distilled in
-    /// `reference/by-topic/apu-2a03/apu-2a03-reference.md` §4.5).
+    /// dropping to 0 (NESdev Wiki, "APU Triangle"
+    /// <https://www.nesdev.org/wiki/APU_Triangle>).
     fn output(&self) -> u8 {
         // Emulator choice, not hardware: a period below 2 steps the
         // sequencer far above audibility, and the real console's
@@ -3010,8 +3010,8 @@ mod tests {
 
     /// #1567: the linear counter gates the sequencer, not the output.
     /// When it expires the triangle freezes on its current step and the
-    /// DAC keeps emitting that level (NESdev `APU_Triangle`, distilled in
-    /// `reference/by-topic/apu-2a03/apu-2a03-reference.md` §4.5).
+    /// DAC keeps emitting that level (NESdev Wiki, "APU Triangle"
+    /// <https://www.nesdev.org/wiki/APU_Triangle>).
     #[test]
     fn triangle_holds_its_step_when_linear_counter_expires() {
         let mut tri = triangle_at_step_5();
