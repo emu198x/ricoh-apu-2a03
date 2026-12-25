@@ -977,6 +977,21 @@ fn default_five_step_seq() -> &'static [u16; 5] {
 // APU
 // ---------------------------------------------------------------------------
 
+fn default_sample_rate() -> u32 {
+    Apu::SAMPLE_RATE
+}
+
+/// The DC-blocking filter's coefficient, which keeps its cutoff near 37 Hz at
+/// any output rate.
+fn high_pass_alpha(sample_rate: u32) -> f32 {
+    const AT_48_KHZ: f32 = 0.9952;
+    if sample_rate == Apu::SAMPLE_RATE {
+        return AT_48_KHZ;
+    }
+    let rate = sample_rate as f32;
+    rate / (rate + Apu::SAMPLE_RATE as f32 * (1.0 / AT_48_KHZ - 1.0))
+}
+
 /// Ricoh 2A03 APU.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Apu {
@@ -1062,6 +1077,10 @@ pub struct Apu {
     /// snapshots from before #1568 restore with a fresh phase.
     #[serde(default)]
     sample_error: u32,
+    /// Output samples a second. Left out of snapshots: it belongs to the
+    /// host, not the machine, and a restored APU starts at 48 kHz again.
+    #[serde(skip, default = "default_sample_rate")]
+    sample_rate: u32,
     buffer: Vec<f32>,
 
     // Per-channel downsampling (linear pre-mix levels, normalised to -1..1)
@@ -1083,7 +1102,7 @@ pub struct Apu {
 }
 
 impl Apu {
-    /// Output sample rate.
+    /// Output sample rate, unless [`Self::set_sample_rate`] changes it.
     const SAMPLE_RATE: u32 = 48_000;
 
     /// Create an APU with NTSC timing (default).
@@ -1134,6 +1153,7 @@ impl Apu {
             accumulator: 0.0,
             sample_count: 0,
             sample_error: 0,
+            sample_rate: Self::SAMPLE_RATE,
             buffer: Vec::with_capacity(Self::SAMPLE_RATE as usize / 50 + 1),
             channel_accumulators: [0.0; 5],
             channel_buffers: [
@@ -1207,6 +1227,18 @@ impl Apu {
     #[must_use]
     pub const fn region(&self) -> ApuRegion {
         self.region
+    }
+
+    /// Output samples a second: 48,000 unless changed.
+    #[must_use]
+    pub const fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+
+    /// Produce `rate` samples a second from here on, from 1 to the CPU clock.
+    /// Snapshots don't keep it, so set it again after restoring one.
+    pub fn set_sample_rate(&mut self, rate: u32) {
+        self.sample_rate = rate.clamp(1, self.region.cpu_hz());
     }
 
     /// Current host-side audio controls.
@@ -1555,7 +1587,7 @@ impl Apu {
         // ticks on NTSC (37.29 on average) and 34 or 35 on PAL (34.64).
         // Resetting to 0 without the carry made every sample ceil() ticks
         // long — 47,099 Hz on NTSC for a stream labelled 48 kHz (#1568).
-        self.sample_error += Self::SAMPLE_RATE;
+        self.sample_error += self.sample_rate;
         let cpu_hz = self.region.cpu_hz();
         if self.sample_error >= cpu_hz {
             self.sample_error -= cpu_hz;
@@ -1564,8 +1596,8 @@ impl Apu {
 
             // DC-blocking high-pass filter: removes mixer's inherent DC offset.
             // y[n] = α * (y[n-1] + x[n] - x[n-1]), α ≈ 0.9952 (~37 Hz at 48 kHz)
-            const ALPHA: f32 = 0.9952;
-            let filtered = ALPHA * (self.hp_prev_out + avg - self.hp_prev_in);
+            let filtered =
+                high_pass_alpha(self.sample_rate) * (self.hp_prev_out + avg - self.hp_prev_in);
             self.hp_prev_in = avg;
             self.hp_prev_out = filtered;
 
@@ -1801,6 +1833,27 @@ impl Apu {
                 Vec::with_capacity(Self::SAMPLE_RATE as usize / 50 + 1),
             ],
         )
+    }
+
+    /// Move the pending mixed samples into `out`, replacing what it held.
+    /// Unlike [`Self::take_buffer`], neither side gives up its memory, so an
+    /// audio thread can call it without allocating. The per-channel samples
+    /// for the same span are discarded: take those first.
+    pub fn drain_buffer_into(&mut self, out: &mut Vec<f32>) {
+        out.clear();
+        out.append(&mut self.buffer);
+        for channel in &mut self.channel_buffers {
+            channel.clear();
+        }
+    }
+
+    /// Move the pending per-channel samples into `out`, replacing what it
+    /// held, in [`Self::take_channel_buffers`]'s order and range.
+    pub fn drain_channel_buffers_into(&mut self, out: &mut [Vec<f32>; 5]) {
+        for (destination, source) in out.iter_mut().zip(&mut self.channel_buffers) {
+            destination.clear();
+            destination.append(source);
+        }
     }
 
     /// Number of audio samples pending in the buffer.
@@ -3470,5 +3523,57 @@ mod tests {
     fn apu_default_matches_new() {
         let _a = Apu::default();
         // Just touching Default::default is enough to cover those lines.
+    }
+
+    #[test]
+    fn the_output_rate_can_be_chosen() {
+        for region in [ApuRegion::Ntsc, ApuRegion::Pal] {
+            for rate in [8_000, 44_100, 48_000, 96_000] {
+                let mut apu = Apu::new_with_region(region);
+                apu.set_sample_rate(rate);
+                for _ in 0..region.cpu_hz() {
+                    apu.tick();
+                }
+                assert_eq!(apu.sample_rate(), rate);
+                assert_eq!(apu.buffer_len(), rate as usize, "{region:?} at {rate}");
+            }
+        }
+        let mut apu = Apu::new();
+        apu.set_sample_rate(0);
+        assert_eq!(apu.sample_rate(), 1);
+        // At 48 kHz the filter is exactly what it always was, and elsewhere
+        // it still falls by the same amount in the same time.
+        assert_eq!(high_pass_alpha(48_000), 0.9952);
+        let after = |rate: u32| high_pass_alpha(rate).powf(rate as f32 / 100.0);
+        for rate in [44_100, 96_000] {
+            assert!((after(rate) - after(48_000)).abs() < 0.001, "{rate}");
+        }
+    }
+
+    #[test]
+    fn draining_matches_taking_and_keeps_the_memory() {
+        let mut apu = Apu::new();
+        for (address, value) in [
+            (0x4015, 0x0F),
+            (0x4000, 0xBF),
+            (0x4002, 0xFD),
+            (0x4003, 0x00),
+        ] {
+            apu.write(address, value);
+        }
+        for _ in 0..20_000 {
+            apu.tick();
+        }
+        let mut taken = apu.clone();
+        let mut mix = Vec::with_capacity(1_000);
+        let mut channels: [Vec<f32>; 5] = std::array::from_fn(|_| Vec::with_capacity(1_000));
+        let room = apu.buffer.capacity();
+        apu.drain_channel_buffers_into(&mut channels);
+        apu.drain_buffer_into(&mut mix);
+        assert!(!mix.is_empty());
+        assert_eq!(channels, taken.take_channel_buffers());
+        assert_eq!(mix, taken.take_buffer());
+        assert_eq!(apu.buffer_len(), 0);
+        assert_eq!((apu.buffer.capacity(), mix.capacity()), (room, 1_000));
     }
 }
