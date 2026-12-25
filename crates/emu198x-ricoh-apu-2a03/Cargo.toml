@@ -9,6 +9,7 @@ edition.workspace = true
 version = "0.6.2"
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
 # The repository README, so crates.io shows the same page as GitHub.
 readme = "../../README.md"
 keywords = ["nes", "2a03", "apu", "audio-chip", "emulator"]
