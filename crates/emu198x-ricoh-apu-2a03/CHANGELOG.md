@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.3](https://github.com/emu198x/ricoh-apu-2a03/compare/emu198x-ricoh-apu-2a03-v0.6.2...emu198x-ricoh-apu-2a03-v0.6.3) - 2026-12-25
+
+### Added
+
+- choose the output rate, and take samples without allocating
+
 ## [0.6.2] - 2026-11-30
 
 ### Changed

@@ -25,7 +25,7 @@ checksum = "edd0f118536f44f5ccd48bcb8b111bdc3de888b58c74639dfb034a357d0f206d"
 
 [[package]]
 name = "emu198x-ricoh-apu-2a03"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "postcard",
  "serde",
