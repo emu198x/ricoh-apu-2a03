@@ -992,6 +992,29 @@ fn high_pass_alpha(sample_rate: u32) -> f32 {
     rate / (rate + Apu::SAMPLE_RATE as f32 * (1.0 / AT_48_KHZ - 1.0))
 }
 
+/// The mix of one set of channel levels, kept until a level or a host
+/// control changes.
+#[derive(Clone, Copy)]
+struct MixedLevels {
+    /// The levels this is the mix of.
+    levels: [u8; 5],
+    /// Each channel's level after the host's controls, scaled to 0..1.
+    linear: [f32; 5],
+    /// The mixed output, before any expansion audio.
+    sample: f32,
+}
+
+impl Default for MixedLevels {
+    /// Matches no real set of levels, so the next tick works out the mix.
+    fn default() -> Self {
+        Self {
+            levels: [u8::MAX; 5],
+            linear: [0.0; 5],
+            sample: 0.0,
+        }
+    }
+}
+
 /// Ricoh 2A03 APU.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Apu {
@@ -1087,6 +1110,10 @@ pub struct Apu {
     channel_accumulators: [f32; 5],
     channel_buffers: [Vec<f32>; 5],
     audio_controls: AudioControls,
+    /// The current mix. Left out of snapshots: it follows from the levels
+    /// and the controls.
+    #[serde(skip)]
+    mixed: MixedLevels,
 
     // DC-blocking high-pass filter (applied at output sample rate).
     // Removes the large DC offset inherent in the non-linear mixer.
@@ -1164,6 +1191,7 @@ impl Apu {
                 Vec::with_capacity(Self::SAMPLE_RATE as usize / 50 + 1),
             ],
             audio_controls: AudioControls::default(),
+            mixed: MixedLevels::default(),
             hp_prev_in: 0.0,
             hp_prev_out: 0.0,
             expansion_audio: 0.0,
@@ -1250,16 +1278,19 @@ impl Apu {
     /// Replace all host-side audio controls.
     pub fn set_audio_controls(&mut self, controls: AudioControls) {
         self.audio_controls = controls.sanitized();
+        self.mixed = MixedLevels::default();
     }
 
     /// Enable or disable one channel in the host mixer.
     pub fn set_audio_channel_enabled(&mut self, channel: ApuChannel, enabled: bool) {
         self.audio_controls.set_channel_enabled(channel, enabled);
+        self.mixed = MixedLevels::default();
     }
 
     /// Set linear gain for one channel in the host mixer.
     pub fn set_audio_channel_gain(&mut self, channel: ApuChannel, gain: f32) {
         self.audio_controls.set_channel_gain(channel, gain);
+        self.mixed = MixedLevels::default();
     }
 
     /// Read an APU register ($4015 is the only readable APU register).
@@ -1540,45 +1571,18 @@ impl Apu {
         // Frame counter
         self.clock_frame_counter();
 
-        // Capture per-channel linear levels (normalised to roughly -1..1).
-        // Pulse/noise envelopes output 0–15, triangle outputs 0–15,
-        // DMC outputs 0–127. Scale each so full-range maps to 0..1,
-        // then centre around zero (subtract 0.5, multiply by 2) to get -1..1.
-        let p1 = self
-            .audio_controls
-            .channel(ApuChannel::Pulse1)
-            .apply(f32::from(self.pulse1.output()));
-        let p2 = self
-            .audio_controls
-            .channel(ApuChannel::Pulse2)
-            .apply(f32::from(self.pulse2.output()));
-        let tri = self
-            .audio_controls
-            .channel(ApuChannel::Triangle)
-            .apply(f32::from(self.triangle.output()));
-        let noi = self
-            .audio_controls
-            .channel(ApuChannel::Noise)
-            .apply(f32::from(self.noise.output()));
-        let dmc = self
-            .audio_controls
-            .channel(ApuChannel::Dmc)
-            .apply(f32::from(self.dmc.output_level));
-
-        let p1_linear = p1 / 15.0;
-        let p2_linear = p2 / 15.0;
-        let tri_linear = tri / 15.0;
-        let noi_linear = noi / 15.0;
-        let dmc_linear = dmc / 127.0;
-
-        self.channel_accumulators[0] += p1_linear;
-        self.channel_accumulators[1] += p2_linear;
-        self.channel_accumulators[2] += tri_linear;
-        self.channel_accumulators[3] += noi_linear;
-        self.channel_accumulators[4] += dmc_linear;
+        // The channel levels change far less often than the APU ticks, so the
+        // mix is worked out again only when one of them has moved.
+        let levels = self.channel_levels();
+        if levels != self.mixed.levels {
+            self.mixed = self.mix_channels(levels);
+        }
+        for (acc, level) in self.channel_accumulators.iter_mut().zip(self.mixed.linear) {
+            *acc += level;
+        }
 
         // Mix and downsample (including expansion audio from cartridge)
-        let sample = self.controlled_mix() + self.expansion_audio;
+        let sample = self.mixed.sample + self.expansion_audio;
         self.accumulator += sample;
         self.sample_count += 1;
 
@@ -1763,25 +1767,43 @@ impl Apu {
         )
     }
 
+    /// The mix of the current levels, whether or not a tick has seen them.
+    #[cfg(test)]
     fn controlled_mix(&self) -> f32 {
+        self.mix_channels(self.channel_levels()).sample
+    }
+
+    /// What each channel's DAC is being given, in [`ApuChannel`] order.
+    fn channel_levels(&self) -> [u8; 5] {
+        [
+            self.pulse1.output(),
+            self.pulse2.output(),
+            self.triangle.output(),
+            self.noise.output(),
+            self.dmc.output_level,
+        ]
+    }
+
+    /// Apply the host's controls to a set of levels, and mix them.
+    fn mix_channels(&self, levels: [u8; 5]) -> MixedLevels {
         let controls = self.audio_controls;
-        self.mix_levels(
+        let level = |channel: ApuChannel| {
             controls
-                .channel(ApuChannel::Pulse1)
-                .apply(f32::from(self.pulse1.output())),
-            controls
-                .channel(ApuChannel::Pulse2)
-                .apply(f32::from(self.pulse2.output())),
-            controls
-                .channel(ApuChannel::Triangle)
-                .apply(f32::from(self.triangle.output())),
-            controls
-                .channel(ApuChannel::Noise)
-                .apply(f32::from(self.noise.output())),
-            controls
-                .channel(ApuChannel::Dmc)
-                .apply(f32::from(self.dmc.output_level)),
-        ) * controls.master_gain()
+                .channel(channel)
+                .apply(f32::from(levels[channel.index()]))
+        };
+        let p1 = level(ApuChannel::Pulse1);
+        let p2 = level(ApuChannel::Pulse2);
+        let tri = level(ApuChannel::Triangle);
+        let noi = level(ApuChannel::Noise);
+        let dmc = level(ApuChannel::Dmc);
+        MixedLevels {
+            levels,
+            // Pulse, triangle and noise run 0-15 and the DMC 0-127; scale
+            // each so its full range is 0..1.
+            linear: [p1 / 15.0, p2 / 15.0, tri / 15.0, noi / 15.0, dmc / 127.0],
+            sample: self.mix_levels(p1, p2, tri, noi, dmc) * controls.master_gain(),
+        }
     }
 
     fn mix_levels(&self, p1: f32, p2: f32, tri: f32, noi: f32, dmc: f32) -> f32 {
@@ -2131,6 +2153,97 @@ mod tests {
                 s.abs() < 0.1,
                 "Silent APU should produce near-zero output, got {s}"
             );
+        }
+    }
+
+    /// Reusing the mix must be invisible: a chip that works it out on every
+    /// tick, given the same register writes, volume changes, DMC data and
+    /// restores, ends each tick with the same bits.
+    #[test]
+    fn reusing_the_mix_changes_nothing() {
+        for region in [ApuRegion::Ntsc, ApuRegion::Pal] {
+            let mut kept = Apu::new_with_region(region);
+            let mut fresh = kept.clone();
+            let mut seed = 0x2A03_u32;
+            let mut random = || {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                seed
+            };
+            let (mut reused, mut mixed) = (0_u32, 0_u32);
+            for apu in [&mut kept, &mut fresh] {
+                apu.write(0x4015, 0x1F);
+            }
+            for tick in 0..400_000 {
+                let r = random();
+                if r.is_multiple_of(97) {
+                    let register = 0x4000 + (r >> 8) as u16 % 0x18;
+                    let value = (r >> 16) as u8;
+                    // Leave the channels on more often than not.
+                    let value = if register == 0x4015 {
+                        value | 0x0F
+                    } else {
+                        value
+                    };
+                    if register != 0x4014 && register != 0x4016 {
+                        kept.write(register, value);
+                        fresh.write(register, value);
+                    }
+                }
+                if r.is_multiple_of(9_973) {
+                    let channel = [
+                        ApuChannel::Pulse1,
+                        ApuChannel::Pulse2,
+                        ApuChannel::Triangle,
+                        ApuChannel::Noise,
+                        ApuChannel::Dmc,
+                    ][(r >> 8) as usize % 5];
+                    let gain = (r >> 16) as f32 / 65_535.0;
+                    for apu in [&mut kept, &mut fresh] {
+                        match r >> 30 {
+                            0 => apu.set_audio_channel_enabled(channel, r & 0x80 != 0),
+                            1 => apu.set_audio_channel_gain(channel, gain),
+                            _ => {
+                                let mut controls = apu.audio_controls();
+                                controls.set_master_gain(gain);
+                                controls.set_channel_enabled(channel, true);
+                                apu.set_audio_controls(controls);
+                            }
+                        }
+                    }
+                }
+                let before = kept.mixed.levels;
+                fresh.mixed = MixedLevels::default();
+                kept.tick();
+                fresh.tick();
+                if kept.mixed.levels == before {
+                    reused += 1;
+                } else {
+                    mixed += 1;
+                }
+                assert_eq!(
+                    (
+                        kept.accumulator.to_bits(),
+                        kept.channel_accumulators.map(f32::to_bits),
+                        kept.irq_pending(),
+                    ),
+                    (
+                        fresh.accumulator.to_bits(),
+                        fresh.channel_accumulators.map(f32::to_bits),
+                        fresh.irq_pending(),
+                    ),
+                    "tick {tick}"
+                );
+            }
+            assert!(
+                reused > 1_000 && mixed > 1_000,
+                "{reused} reused, {mixed} mixed"
+            );
+            let bits = |apu: &mut Apu| -> Vec<u32> {
+                apu.take_buffer().into_iter().map(f32::to_bits).collect()
+            };
+            assert_eq!(bits(&mut kept), bits(&mut fresh));
         }
     }
 
