@@ -538,6 +538,20 @@ impl Sweep {
 // Pulse channel
 // ---------------------------------------------------------------------------
 
+/// Clock a channel's timer `clocks` times: it counts down to 0, and the clock
+/// after that reloads it with `period`. Returns how often it reloaded.
+fn count_down(timer: &mut u16, period: u16, clocks: u32) -> u32 {
+    let left = u32::from(*timer);
+    if clocks <= left {
+        *timer = (left - clocks) as u16;
+        return 0;
+    }
+    let past = clocks - left - 1;
+    let length = u32::from(period) + 1;
+    *timer = (length - 1 - past % length) as u16;
+    past / length + 1
+}
+
 /// Pulse wave channel (two instances: pulse 1 and pulse 2).
 #[derive(Clone, Serialize, Deserialize)]
 struct Pulse {
@@ -575,6 +589,17 @@ impl Pulse {
         } else {
             self.timer -= 1;
         }
+    }
+
+    /// Clock the timer `clocks` times.
+    fn clock_timer_by(&mut self, clocks: u32) {
+        let expired = count_down(&mut self.timer, self.timer_period, clocks);
+        self.duty_pos = ((u32::from(self.duty_pos) + expired) % 8) as u8;
+    }
+
+    /// Whether the duty sequencer can be heard at all.
+    fn audible(&self) -> bool {
+        self.length.active() && self.envelope.output() != 0 && !self.sweep.muting(self.timer_period)
     }
 
     /// Current output (0–15).
@@ -639,6 +664,14 @@ impl Triangle {
             }
         } else {
             self.timer -= 1;
+        }
+    }
+
+    /// Clock the timer `clocks` times.
+    fn clock_timer_by(&mut self, clocks: u32) {
+        let expired = count_down(&mut self.timer, self.timer_period, clocks);
+        if self.length.active() && self.linear_counter > 0 {
+            self.sequence_pos = ((u32::from(self.sequence_pos) + expired) % 32) as u8;
         }
     }
 
@@ -708,14 +741,30 @@ impl Noise {
     fn clock_timer(&mut self) {
         if self.timer == 0 {
             self.timer = self.timer_period;
-            // Feedback: XOR bit 0 with bit 1 (normal) or bit 6 (short mode)
-            let feedback_bit = if self.mode { 6 } else { 1 };
-            let feedback = (self.shift_register & 1) ^ ((self.shift_register >> feedback_bit) & 1);
-            self.shift_register >>= 1;
-            self.shift_register |= feedback << 14;
+            self.shift();
         } else {
             self.timer -= 1;
         }
+    }
+
+    /// Clock the timer `clocks` times.
+    fn clock_timer_by(&mut self, clocks: u32) {
+        for _ in 0..count_down(&mut self.timer, self.timer_period, clocks) {
+            self.shift();
+        }
+    }
+
+    fn shift(&mut self) {
+        // Feedback: XOR bit 0 with bit 1 (normal) or bit 6 (short mode)
+        let feedback_bit = if self.mode { 6 } else { 1 };
+        let feedback = (self.shift_register & 1) ^ ((self.shift_register >> feedback_bit) & 1);
+        self.shift_register >>= 1;
+        self.shift_register |= feedback << 14;
+    }
+
+    /// Whether the shift register can be heard at all.
+    fn audible(&self) -> bool {
+        self.length.active() && self.envelope.output() != 0
     }
 
     /// Current output (0–15).
@@ -1592,34 +1641,158 @@ impl Apu {
         // Resetting to 0 without the carry made every sample ceil() ticks
         // long — 47,099 Hz on NTSC for a stream labelled 48 kHz (#1568).
         self.sample_error += self.sample_rate;
-        let cpu_hz = self.region.cpu_hz();
-        if self.sample_error >= cpu_hz {
-            self.sample_error -= cpu_hz;
-            let avg = self.accumulator / self.sample_count as f32;
-            let count = self.sample_count as f32;
+        if self.sample_error >= self.region.cpu_hz() {
+            self.emit_sample();
+        }
+    }
 
-            // DC-blocking high-pass filter: removes mixer's inherent DC offset.
-            // y[n] = α * (y[n-1] + x[n] - x[n-1]), α ≈ 0.9952 (~37 Hz at 48 kHz)
-            let filtered =
-                high_pass_alpha(self.sample_rate) * (self.hp_prev_out + avg - self.hp_prev_in);
-            self.hp_prev_in = avg;
-            self.hp_prev_out = filtered;
+    /// Turn what has accumulated into one output sample.
+    fn emit_sample(&mut self) {
+        self.sample_error -= self.region.cpu_hz();
+        let avg = self.accumulator / self.sample_count as f32;
+        let count = self.sample_count as f32;
 
-            self.buffer.push(filtered);
+        // DC-blocking high-pass filter: removes mixer's inherent DC offset.
+        // y[n] = α * (y[n-1] + x[n] - x[n-1]), α ≈ 0.9952 (~37 Hz at 48 kHz)
+        let filtered =
+            high_pass_alpha(self.sample_rate) * (self.hp_prev_out + avg - self.hp_prev_in);
+        self.hp_prev_in = avg;
+        self.hp_prev_out = filtered;
 
-            // Emit per-channel downsampled values, centred around zero (-1..1).
-            for (buf, acc) in self
-                .channel_buffers
-                .iter_mut()
-                .zip(self.channel_accumulators.iter())
-            {
-                let ch_avg = acc / count;
-                buf.push(ch_avg * 2.0 - 1.0);
+        self.buffer.push(filtered);
+
+        // Emit per-channel downsampled values, centred around zero (-1..1).
+        for (buf, acc) in self
+            .channel_buffers
+            .iter_mut()
+            .zip(self.channel_accumulators.iter())
+        {
+            let ch_avg = acc / count;
+            buf.push(ch_avg * 2.0 - 1.0);
+        }
+
+        self.accumulator = 0.0;
+        self.sample_count = 0;
+        self.channel_accumulators = [0.0; 5];
+    }
+
+    /// How many cycles are sure to pass before the APU next raises an
+    /// interrupt or asks for a sample byte, if the CPU leaves it alone. A
+    /// machine can let its CPU run that far ahead.
+    #[must_use]
+    pub fn quiet_cycles(&self) -> u32 {
+        let dmc = &self.dmc;
+        if dmc.dma_pending
+            || dmc.dma_cancelled
+            || dmc.transfer_start_delay > 0
+            || self.frame_counter_pending.is_some()
+            || self.frame_reset_countdown > 0
+        {
+            return 0;
+        }
+        let mut quiet = u32::MAX;
+        if self.frame_mode == FrameCounterMode::FourStep && !self.frame_irq_inhibit {
+            quiet = u32::from(self.four_step_seq[3].saturating_sub(self.frame_counter + 1));
+        }
+        // The DMC asks for a byte when it starts on the one it has.
+        if !dmc.sample_buffer_empty && dmc.bytes_remaining > 0 {
+            let bits = u32::from(dmc.bits_remaining.saturating_sub(1));
+            quiet = quiet.min(u32::from(dmc.timer) + bits * u32::from(dmc.timer_period));
+        }
+        quiet
+    }
+
+    /// Advance the APU by `cycles` CPU cycles, as that many [`Self::tick`]s.
+    pub fn run(&mut self, cycles: u32) {
+        let mut left = cycles;
+        while left > 0 {
+            let steady = self.steady_cycles().min(left);
+            if steady == 0 {
+                self.tick();
+                left -= 1;
+            } else {
+                self.run_steady(steady);
+                left -= steady;
             }
+        }
+    }
 
-            self.accumulator = 0.0;
-            self.sample_count = 0;
-            self.channel_accumulators = [0.0; 5];
+    /// How many cycles can pass with only the timers counting, and no channel
+    /// changing its level.
+    fn steady_cycles(&self) -> u32 {
+        if self.pending_frame_clock != 0
+            || self.frame_counter_pending.is_some()
+            || self.frame_reset_countdown > 0
+            || self.dmc.transfer_start_delay > 0
+        {
+            return 0;
+        }
+        let step = usize::from(self.frame_step);
+        let next = match self.frame_mode {
+            FrameCounterMode::FourStep => self.four_step_seq.get(step),
+            FrameCounterMode::FiveStep => self.five_step_seq.get(step),
+        };
+        let Some(next) = next else { return 0 };
+        let mut steady = u32::from(next.saturating_sub(self.frame_counter + 1));
+        steady = steady.min(u32::from(self.dmc.timer));
+        if self.triangle.length.active()
+            && self.triangle.linear_counter > 0
+            && self.triangle.timer_period >= 2
+        {
+            steady = steady.min(u32::from(self.triangle.timer));
+        }
+        // These three count on every other cycle.
+        let cycles = |timer: u16| 2 * u32::from(timer) + u32::from(!self.odd_cycle);
+        for pulse in [&self.pulse1, &self.pulse2] {
+            if pulse.audible() {
+                steady = steady.min(cycles(pulse.timer));
+            }
+        }
+        if self.noise.audible() {
+            steady = steady.min(cycles(self.noise.timer));
+        }
+        steady
+    }
+
+    /// Pass `cycles` cycles, no more than [`Self::steady_cycles`].
+    fn run_steady(&mut self, cycles: u32) {
+        self.triangle.clock_timer_by(cycles);
+        let clocks = (cycles + u32::from(self.odd_cycle)) / 2;
+        self.pulse1.clock_timer_by(clocks);
+        self.pulse2.clock_timer_by(clocks);
+        self.noise.clock_timer_by(clocks);
+        self.odd_cycle ^= cycles & 1 != 0;
+        self.dmc.timer -= cycles as u16;
+        self.frame_counter += cycles as u16;
+
+        let levels = self.channel_levels();
+        if levels != self.mixed.levels {
+            self.mixed = self.mix_channels(levels);
+        }
+        let linear = self.mixed.linear;
+        let sample = self.mixed.sample + self.expansion_audio;
+        let mut left = cycles;
+        while left > 0 {
+            let to_sample =
+                (self.region.cpu_hz() - self.sample_error).div_ceil(self.sample_rate.max(1));
+            let count = left.min(to_sample);
+            // Added one at a time, because rounding makes one multiplication
+            // come out differently.
+            let (mut sum, mut channels) = (self.accumulator, self.channel_accumulators);
+            for _ in 0..count {
+                sum += sample;
+                for (channel, level) in channels.iter_mut().zip(linear) {
+                    *channel += level;
+                }
+            }
+            self.accumulator = sum;
+            self.channel_accumulators = channels;
+            self.sample_count += count;
+            self.sample_error += count * self.sample_rate;
+            if self.sample_error >= self.region.cpu_hz() {
+                self.emit_sample();
+            }
+            left -= count;
         }
     }
 
@@ -2152,6 +2325,86 @@ mod tests {
             assert!(
                 s.abs() < 0.1,
                 "Silent APU should produce near-zero output, got {s}"
+            );
+        }
+    }
+
+    /// Running a batch must match as many ticks, whatever is written between
+    /// them, and nothing may interrupt or ask for a byte in a quiet stretch.
+    #[test]
+    fn a_batch_matches_single_ticks() {
+        for region in [ApuRegion::Ntsc, ApuRegion::Pal] {
+            let mut batched = Apu::new_with_region(region);
+            let mut stepped = batched.clone();
+            let mut seed = 0x2A03_u32;
+            let mut random = || {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                seed
+            };
+            let (mut interrupts, mut fetches, mut quiet_cycles) = (0, 0, 0_u64);
+            for round in 0..12_000 {
+                let r = random();
+                let register = 0x4000 + (r >> 8) as u16 % 0x18;
+                let mut value = (r >> 16) as u8;
+                if register == 0x4015 {
+                    value |= 0x1F;
+                }
+                if register == 0x4017 {
+                    value &= 0xBF;
+                }
+                let parity = r & 1 != 0;
+                for apu in [&mut batched, &mut stepped] {
+                    apu.cpu_cycle_odd = parity;
+                    apu.expansion_audio = f32::from(value) / 1024.0;
+                    if r.is_multiple_of(5) {
+                        let _ = apu.read(0x4015);
+                    }
+                    if r.is_multiple_of(3) && !matches!(register, 0x4014 | 0x4016) {
+                        apu.write(register, value);
+                    }
+                    apu.dmc.dma_cancelled = false;
+                    if apu.dmc.dma_pending && r.is_multiple_of(4) {
+                        apu.dmc.receive_dma_byte(value);
+                    }
+                }
+                let cycles = match r >> 29 {
+                    0 => 1 + (r >> 4) % 9_000,
+                    1..=3 => 1 + (r >> 4) % 400,
+                    _ => 1 + (r >> 4) % 12,
+                };
+                let quiet = batched.quiet_cycles();
+                let before = (stepped.irq_pending(), stepped.dmc.dma_pending);
+                batched.run(cycles);
+                for cycle in 0..cycles {
+                    stepped.tick();
+                    if cycle < quiet {
+                        quiet_cycles += 1;
+                        assert_eq!(
+                            (stepped.irq_pending(), stepped.dmc.dma_pending),
+                            before,
+                            "round {round}, cycle {cycle} of {quiet}"
+                        );
+                    }
+                }
+                interrupts += u32::from(stepped.irq_pending() && !before.0);
+                fetches += u32::from(stepped.dmc.dma_pending && !before.1);
+                assert!(
+                    postcard::to_allocvec(&batched).expect("encode")
+                        == postcard::to_allocvec(&stepped).expect("encode"),
+                    "{region:?} round {round}: {cycles} cycles differ"
+                );
+                if round % 16 == 0 {
+                    batched.take_buffer();
+                    stepped.take_buffer();
+                    batched.take_channel_buffers();
+                    stepped.take_channel_buffers();
+                }
+            }
+            assert!(
+                interrupts > 50 && fetches > 200 && quiet_cycles > 100_000,
+                "{interrupts} interrupts, {fetches} fetches, {quiet_cycles} quiet cycles"
             );
         }
     }
