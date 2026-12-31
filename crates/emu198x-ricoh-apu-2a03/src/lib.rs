@@ -1153,6 +1153,10 @@ pub struct Apu {
     /// host, not the machine, and a restored APU starts at 48 kHz again.
     #[serde(skip, default = "default_sample_rate")]
     sample_rate: u32,
+    /// CPU cycles a second. Left out of snapshots, like the sample rate: a
+    /// restored APU goes back to its region's clock.
+    #[serde(skip)]
+    cpu_clock: Option<u32>,
     buffer: Vec<f32>,
 
     // Per-channel downsampling (linear pre-mix levels, normalised to -1..1)
@@ -1230,6 +1234,7 @@ impl Apu {
             sample_count: 0,
             sample_error: 0,
             sample_rate: Self::SAMPLE_RATE,
+            cpu_clock: None,
             buffer: Vec::with_capacity(Self::SAMPLE_RATE as usize / 50 + 1),
             channel_accumulators: [0.0; 5],
             channel_buffers: [
@@ -1306,6 +1311,32 @@ impl Apu {
         self.region
     }
 
+    /// CPU cycles a second: the region's, unless changed.
+    #[must_use]
+    pub const fn cpu_clock(&self) -> u32 {
+        match self.cpu_clock {
+            Some(hz) => hz,
+            None => self.region.cpu_hz(),
+        }
+    }
+
+    /// Run from a CPU clock of `hz` instead of the region's.
+    ///
+    /// This is for the UA6527P in the Dendy and similar Famicom clones, which
+    /// counts out notes, samples and frames in the same numbers of cycles as
+    /// an NTSC 2A03, but runs at 26.601712 MHz / 15 = 1,773,448 Hz (NESdev
+    /// wiki, "Cycle reference chart"). Everything it plays is 0.9% lower and
+    /// slower. Only the output samples need to know.
+    ///
+    /// Snapshots don't keep the clock, so set it again after restoring one,
+    /// before setting the sample rate.
+    pub fn set_cpu_clock(&mut self, hz: u32) {
+        let hz = hz.max(1);
+        self.cpu_clock = Some(hz);
+        self.sample_rate = self.sample_rate.min(hz);
+        self.sample_error = self.sample_error.min(hz - 1);
+    }
+
     /// Output samples a second: 48,000 unless changed.
     #[must_use]
     pub const fn sample_rate(&self) -> u32 {
@@ -1315,7 +1346,7 @@ impl Apu {
     /// Produce `rate` samples a second from here on, from 1 to the CPU clock.
     /// Snapshots don't keep it, so set it again after restoring one.
     pub fn set_sample_rate(&mut self, rate: u32) {
-        self.sample_rate = rate.clamp(1, self.region.cpu_hz());
+        self.sample_rate = rate.clamp(1, self.cpu_clock());
     }
 
     /// Current host-side audio controls.
@@ -1641,14 +1672,14 @@ impl Apu {
         // Resetting to 0 without the carry made every sample ceil() ticks
         // long — 47,099 Hz on NTSC for a stream labelled 48 kHz (#1568).
         self.sample_error += self.sample_rate;
-        if self.sample_error >= self.region.cpu_hz() {
+        if self.sample_error >= self.cpu_clock() {
             self.emit_sample();
         }
     }
 
     /// Turn what has accumulated into one output sample.
     fn emit_sample(&mut self) {
-        self.sample_error -= self.region.cpu_hz();
+        self.sample_error -= self.cpu_clock();
         let avg = self.accumulator / self.sample_count as f32;
         let count = self.sample_count as f32;
 
@@ -1774,7 +1805,7 @@ impl Apu {
         let mut left = cycles;
         while left > 0 {
             let to_sample =
-                (self.region.cpu_hz() - self.sample_error).div_ceil(self.sample_rate.max(1));
+                (self.cpu_clock() - self.sample_error).div_ceil(self.sample_rate.max(1));
             let count = left.min(to_sample);
             // Added one at a time, because rounding makes one multiplication
             // come out differently.
@@ -1789,7 +1820,7 @@ impl Apu {
             self.channel_accumulators = channels;
             self.sample_count += count;
             self.sample_error += count * self.sample_rate;
-            if self.sample_error >= self.region.cpu_hz() {
+            if self.sample_error >= self.cpu_clock() {
                 self.emit_sample();
             }
             left -= count;
@@ -2333,8 +2364,15 @@ mod tests {
     /// them, and nothing may interrupt or ask for a byte in a quiet stretch.
     #[test]
     fn a_batch_matches_single_ticks() {
-        for region in [ApuRegion::Ntsc, ApuRegion::Pal] {
+        for (region, clock) in [
+            (ApuRegion::Ntsc, None),
+            (ApuRegion::Pal, None),
+            (ApuRegion::Ntsc, Some(1_773_448)),
+        ] {
             let mut batched = Apu::new_with_region(region);
+            if let Some(hz) = clock {
+                batched.set_cpu_clock(hz);
+            }
             let mut stepped = batched.clone();
             let mut seed = 0x2A03_u32;
             let mut random = || {
@@ -2753,6 +2791,65 @@ mod tests {
                 "{region:?}: emitted {emitted} samples per emulated second, expected {expected} ± 1"
             );
         }
+    }
+
+    /// A Dendy's APU has NTSC's periods at a slower clock, so it plays the same
+    /// timer 0.9% flat, still at the advertised sample rate.
+    #[test]
+    fn another_cpu_clock_moves_the_pitch_and_not_the_sample_rate() {
+        const DENDY: u32 = 1_773_448;
+        let mut apu = Apu::new();
+        assert_eq!(apu.cpu_clock(), ApuRegion::Ntsc.cpu_hz());
+        apu.set_cpu_clock(DENDY);
+        assert_eq!(apu.cpu_clock(), DENDY);
+        for (register, value) in [
+            (0x4015, 0x01),
+            (0x4000, 0xBF),
+            (0x4001, 0x00),
+            (0x4002, 253),
+            (0x4003, 0x08),
+        ] {
+            apu.write(register, value);
+        }
+        const SECONDS: u32 = 10;
+        for _ in 0..DENDY * SECONDS {
+            apu.tick();
+        }
+        let samples = apu.take_buffer().len();
+        assert!(samples.abs_diff((Apu::SAMPLE_RATE * SECONDS) as usize) <= 1);
+        let [pulse1, ..] = apu.take_channel_buffers();
+        let rises = pulse1
+            .windows(2)
+            .filter(|pair| pair[0] < 0.0 && pair[1] >= 0.0)
+            .count();
+        // 1,773,448 / (16 x 254) = 436.4 Hz, against NTSC's 440.4.
+        let measured = rises as f64 / f64::from(SECONDS);
+        assert!((measured - 436.4).abs() < 0.2, "{measured} Hz");
+    }
+
+    /// The clock is the console's, not part of what the APU was doing.
+    #[test]
+    fn a_snapshot_leaves_out_the_cpu_clock() {
+        let mut usual = Apu::new();
+        usual.tick();
+        let mut slow = Apu::new();
+        slow.set_cpu_clock(1_773_448);
+        slow.tick();
+        let saved = postcard::to_allocvec(&slow).expect("encode");
+        assert!(saved == postcard::to_allocvec(&usual).expect("encode"));
+        let restored: Apu = postcard::from_bytes(&saved).expect("decode");
+        assert_eq!(restored.cpu_clock(), ApuRegion::Ntsc.cpu_hz());
+    }
+
+    /// A sample may be almost due when the clock changes.
+    #[test]
+    fn a_slower_clock_does_not_overrun_a_sample() {
+        let mut apu = Apu::new();
+        apu.sample_error = ApuRegion::Ntsc.cpu_hz() - 1;
+        apu.set_cpu_clock(1_000);
+        assert_eq!(apu.sample_rate(), 1_000);
+        apu.run(3);
+        assert_eq!(apu.take_buffer().len(), 3);
     }
 
     /// #1568: a pulse at timer 253 is 1,789,773 / (16 × 254) = 440.4 Hz on
