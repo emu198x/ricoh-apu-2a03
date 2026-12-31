@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.6](https://github.com/emu198x/ricoh-apu-2a03/compare/emu198x-ricoh-apu-2a03-v0.6.5...emu198x-ricoh-apu-2a03-v0.6.6) - 2026-12-31
+
+### Added
+
+- let an APU run from a CPU clock of its own
+
 ## [0.6.5](https://github.com/emu198x/ricoh-apu-2a03/compare/emu198x-ricoh-apu-2a03-v0.6.4...emu198x-ricoh-apu-2a03-v0.6.5) - 2026-12-29
 
 ### Performance
